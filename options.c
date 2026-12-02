@@ -75,6 +75,8 @@ void options_set_defaults() {
         options.accessKey = getenv("accessKey");
     if (options.secretKey == NULL)
         options.secretKey = getenv("secretKey");
+    if (options.token == NULL)
+        options.token = getenv("COLLECTOR_TOKEN");
     options.debug = 0;
     options.port = 8010;
     options.buffer_size = 1024;
@@ -93,7 +95,7 @@ void usage(FILE *fp) {
     fprintf(fp,
 "ntc: network traffic collector usage on an interface by host\n"
 "\n"
-"Synopsis: ntc -h | [-i interface] [-u push data url]\n"
+"Synopsis: ntc -h | [-i interface] [-s push data url] [-T token]\n"
 "\n"
 "   -h                  display this message\n"
 "   -i interface        listen on named interface\n"
@@ -111,6 +113,8 @@ void usage(FILE *fp) {
 "                                                                 and 100.100 network segment\n"
 "   -A accessKey        Specify the access key used for signing, default get from env 'accessKey'\n"
 "   -S secretKey        Specify the secret key used for signing, default get from env 'secretKey'\n"
+"   -T token            Send 'Authorization: Bearer <token>' instead of HMAC-SHA1 signing,\n"
+"                       default get from env 'COLLECTOR_TOKEN'. Takes precedence over -A/-S.\n"
 "   -d                  Output debug log, This will output all captured packet header information, use with caution\n"
 "\n"
 "ntc, version v1.1.3\n"
@@ -122,7 +126,7 @@ void options_read_args(int argc, char **argv) {
     int opt;
 
     opterr = 0;
-    char opt_str[] = "hi:s:I:f:A:S:dp:";
+    char opt_str[] = "hi:s:I:f:A:S:T:dp:";
     while ((opt = getopt(argc, argv, opt_str)) != -1) {
         switch (opt) {
             case 'h':
@@ -145,6 +149,9 @@ void options_read_args(int argc, char **argv) {
                 break;
             case 'S':
                 options.secretKey = optarg;
+                break;
+            case 'T':
+                options.token = optarg;
                 break;
             case 'd':
                 options.debug = 1;
