@@ -221,37 +221,6 @@ size_t read_response_header(char *buffer, size_t size, size_t nitems, void *user
     return length;
 }
 
-/* Render the per-disk usage array. An entry that does not fit is dropped whole,
- * so the payload is either valid JSON or an empty array, never truncated. */
-static void build_disk_json(const DiskUsage *disks, int count, char *buffer, size_t size) {
-    int emitted = 0;
-    size_t used = (size_t)snprintf(buffer, size, "[");
-    if (used >= size) {
-        buffer[0] = '\0';
-        return;
-    }
-    for (int i = 0; i < count; i++) {
-        char entry[256];
-        int written = snprintf(entry, sizeof(entry),
-                               "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\","
-                               "\"total\":%lld,\"used\":%lld,\"usage\":%.4f}",
-                               emitted ? "," : "",
-                               disks[i].mount, disks[i].device, disks[i].fstype,
-                               disks[i].total, disks[i].used, disks[i].usage);
-        if (written < 0 || (size_t)written >= sizeof(entry)) {
-            continue;
-        }
-        if (used + (size_t)written + 2 > size) {   // room for ']' and the NUL
-            break;
-        }
-        memcpy(buffer + used, entry, (size_t)written);
-        used += (size_t)written;
-        emitted++;
-    }
-    buffer[used++] = ']';
-    buffer[used] = '\0';
-}
-
 void push_data_loop() {
 
     CURL * curl = curl_easy_init ( ) ;
@@ -330,7 +299,7 @@ void push_data_loop() {
             Meter mem = get_memory_meter();
             DiskUsage disks[DISK_MAX];
             int disk_count = get_disk_usage(disks, DISK_MAX);
-            build_disk_json(disks, disk_count, disks_json, sizeof(disks_json));
+            format_disk_json(disks, disk_count, disks_json, sizeof(disks_json));
 
             /* Timestamp taken after the samples, so `end` really is the end of
              * the window the payload describes. */

@@ -183,6 +183,47 @@ void test_disk_usage_bounds() {
     assert(get_disk_usage(disks, 0) == 0);
 }
 
+/* The disks array has to survive every shape the host throws at it: no
+ * entries, several entries, and a buffer too small for the tail. A malformed
+ * array would cost the whole report, not just the disk section. */
+void test_format_disk_json() {
+    DiskUsage disks[2];
+    memset(disks, 0, sizeof(disks));
+    snprintf(disks[0].mount, DISK_PATH_MAX, "%s", "/");
+    snprintf(disks[0].device, DISK_PATH_MAX, "%s", "/dev/vda1");
+    snprintf(disks[0].fstype, sizeof(disks[0].fstype), "%s", "ext4");
+    disks[0].total = 1000;
+    disks[0].used = 250;
+    disks[0].usage = 0.25;
+    snprintf(disks[1].mount, DISK_PATH_MAX, "%s", "/data");
+    snprintf(disks[1].device, DISK_PATH_MAX, "%s", "/dev/vdb1");
+    snprintf(disks[1].fstype, sizeof(disks[1].fstype), "%s", "xfs");
+    disks[1].total = 2000;
+    disks[1].used = 1000;
+    disks[1].usage = 0.5;
+
+    char buffer[512];
+
+    format_disk_json(disks, 0, buffer, sizeof(buffer));
+    assert(strcmp(buffer, "[]") == 0);
+
+    format_disk_json(disks, 2, buffer, sizeof(buffer));
+    assert(strstr(buffer, "\"mount\":\"/\"") != NULL);
+    assert(strstr(buffer, "\"mount\":\"/data\"") != NULL);
+    assert(strstr(buffer, "\"usage\":0.2500") != NULL);
+    // Exactly one separator between the two records, and one closing bracket.
+    const char *separator = strstr(buffer, "},{");
+    assert(separator != NULL);
+    assert(strstr(separator + 2, "},{") == NULL);
+    assert(buffer[strlen(buffer) - 1] == ']');
+
+    // A buffer with room for one entry keeps one entry and still closes.
+    char tight[180];
+    format_disk_json(disks, 2, tight, sizeof(tight));
+    assert(tight[strlen(tight) - 1] == ']');
+    assert(strstr(tight, "\"mount\":\"/data\"") == NULL);
+}
+
 int main(int argc, char **argv) {
     //test_regex_match();
     //test_filter();
@@ -193,6 +234,7 @@ int main(int argc, char **argv) {
     test_cpu_usage_between();
     test_meter_bounds();
     test_disk_usage_bounds();
+    test_format_disk_json();
 
     DiskUsage disks[DISK_MAX];
     int disk_count = get_disk_usage(disks, DISK_MAX);

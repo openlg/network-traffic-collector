@@ -389,6 +389,37 @@ int get_disk_usage(DiskUsage *disks, int max) {
 
 #endif
 
+/* Renders the records as a JSON array. An entry that does not fit is dropped
+ * whole, so the result is either a complete array or "[]", never truncated. */
+void format_disk_json(const DiskUsage *disks, int count, char *buffer, size_t size) {
+	int emitted = 0;
+	size_t used = (size_t)snprintf(buffer, size, "[");
+	if (used >= size) {
+		buffer[0] = '\0';
+		return;
+	}
+	for (int i = 0; i < count; i++) {
+		char entry[256];
+		int written = snprintf(entry, sizeof(entry),
+							   "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\","
+							   "\"total\":%lld,\"used\":%lld,\"usage\":%.4f}",
+							   emitted ? "," : "",
+							   disks[i].mount, disks[i].device, disks[i].fstype,
+							   disks[i].total, disks[i].used, disks[i].usage);
+		if (written < 0 || (size_t)written >= sizeof(entry)) {
+			continue;
+		}
+		if (used + (size_t)written + 2 > size) {	// room for ']' and the NUL
+			break;
+		}
+		memcpy(buffer + used, entry, (size_t)written);
+		used += (size_t)written;
+		emitted++;
+	}
+	buffer[used++] = ']';
+	buffer[used] = '\0';
+}
+
 double cpu_usage_between(const unsigned long long previous[CPU_TICK_FIELDS],
                          const unsigned long long current[CPU_TICK_FIELDS]) {
 	unsigned long long total_delta = 0, busy_delta = 0;

@@ -5,6 +5,8 @@
 #ifndef NETWORK_TRAFFIC_COLLECTOR_UTIL_H
 #define NETWORK_TRAFFIC_COLLECTOR_UTIL_H
 
+#include <stddef.h>
+
 /* user, nice, system, idle, iowait, irq, softirq -- the first seven fields of
  * the aggregate "cpu" line in /proc/stat. */
 #define CPU_TICK_FIELDS 7
@@ -57,5 +59,9 @@ double cpu_usage_between(const unsigned long long previous[CPU_TICK_FIELDS],
 /* Fills up to `max` entries with one record per distinct mounted block device
  * and returns the count written (0 when nothing qualifies). */
 int get_disk_usage(DiskUsage *disks, int max);
+
+/* Renders those records as the JSON array carried in metadata.disks. Always
+ * writes either a complete array or "[]", never a truncated one. */
+void format_disk_json(const DiskUsage *disks, int count, char *buffer, size_t size);
 
 #endif //NETWORK_TRAFFIC_COLLECTOR_UTIL_H
