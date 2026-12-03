@@ -15,8 +15,11 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    - name: Update APT Repository
+      run: sudo apt-get update
+
     - name: Install Library
-      run: sudo apt-get install libcurl4-openssl-dev libpcap-dev libssl-dev
+      run: sudo apt-get install -y libcurl4-openssl-dev libpcap-dev libssl-dev
 
     - name: Configure CMake
       run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
