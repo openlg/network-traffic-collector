@@ -240,7 +240,8 @@ void push_data_loop() {
         struct curl_slist *headers = NULL;
         time_t start = time(NULL);
 
-        int enable_sign = options.accessKey != NULL && options.secretKey != NULL;
+        int use_token = options.token != NULL && options.token[0] != '\0';
+        int enable_sign = !use_token && options.accessKey != NULL && options.secretKey != NULL;
         char *nonce = (char *)malloc(11 * sizeof(char));
 
         for (int i = 0; i < sizeof(if_hw_addr); ++i) {
@@ -256,6 +257,16 @@ void push_data_loop() {
             version = "";
 
         headers = curl_slist_append(headers, "Content-Type: application/json");
+
+        if (use_token) {
+            /* Static bearer token auth: same scheme the runtime SDK uses for
+             * status reports. Replaces HMAC signing entirely. */
+            char *auth_header = build_bearer_header(options.token);
+            if (auth_header != NULL) {
+                headers = curl_slist_append(headers, auth_header);
+                free(auth_header);
+            }
+        }
 
         char send_str[20];
         char recv_str[20];

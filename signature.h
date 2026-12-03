@@ -9,4 +9,8 @@ unsigned char* compute_hmac_sha1(const char *key, const char *data, unsigned int
 char* base64_encode(unsigned char *input, unsigned int length) ;
 char* sign(char *nonce, char *signVersion, char *accessKey, char *secretKey, char *ts, char *body);
 
+/* Build the "Authorization: Bearer <token>" header value for static-token auth.
+ * Returns NULL when the token is absent or empty; caller frees the result. */
+char* build_bearer_header(const char *token);
+
 #endif //NETWORK_TRAFFIC_COLLECTOR_SIGNATURE_H

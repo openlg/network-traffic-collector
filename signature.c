@@ -41,8 +41,7 @@ char* base64_encode(unsigned char *input, unsigned int length) {
     return base64text;
 }
 
-char* sign(char *nonce, char *signVersion, char *accessKey, char *secretKey, char *ts, char *body) {
-    char stringToSign[strlen(nonce) + strlen(signVersion) + strlen(accessKey) + strlen(body) + 100];
+char* sign(char *nonce, char *signVersion, char *accessKey, char *secretKey, char *ts, char *body) {    char stringToSign[strlen(nonce) + strlen(signVersion) + strlen(accessKey) + strlen(body) + 100];
     sprintf(stringToSign, "POST:accessKey=%s&nonce=%s&signVersion=%s&ts=%s:%s",
             accessKey, nonce, signVersion, ts, body);
 
@@ -53,5 +52,18 @@ char* sign(char *nonce, char *signVersion, char *accessKey, char *secretKey, cha
 
     free(hmac_sha1);
     return base64;
+}
+
+char* build_bearer_header(const char *token) {
+    if (token == NULL || token[0] == '\0') {
+        return NULL;
+    }
+    size_t len = strlen(token) + sizeof("Authorization: Bearer ");
+    char *header = (char *) malloc(len);
+    if (header == NULL) {
+        return NULL;
+    }
+    snprintf(header, len, "Authorization: Bearer %s", token);
+    return header;
 }
 

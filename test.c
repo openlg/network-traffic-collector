@@ -8,8 +8,47 @@
 #include <string.h>
 #include <unistd.h>
 #include "filter.h"
+#include "options.h"
 #include "signature.h"
 #include "util.h"
+
+extern options_t options;
+
+/* -T must set the static token, and the token must win over -A/-S so the
+ * HMAC code path is not entered when both are supplied. */
+void test_static_token_option() {
+    char *argv[] = {"ntc", "-T", "sdk-static-token-abc", NULL};
+    options_set_defaults();
+    options.accessKey = "some-access-key";
+    options.secretKey = "some-secret-key";
+
+    options_read_args(3, argv);
+
+    assert(options.token != NULL);
+    assert(strcmp(options.token, "sdk-static-token-abc") == 0);
+}
+
+void test_token_from_env() {
+    options_set_defaults();    options.token = NULL;
+    setenv("COLLECTOR_TOKEN", "env-token", 1);
+    options_set_defaults();
+
+    assert(options.token != NULL);
+    assert(strcmp(options.token, "env-token") == 0);
+    unsetenv("COLLECTOR_TOKEN");
+}
+
+/* The header handed to libcurl must be exactly what the control plane reads
+ * from Authorization; empty/absent tokens must yield no header at all. */
+void test_build_bearer_header() {
+    char *header = build_bearer_header("abc123");
+    assert(header != NULL);
+    assert(strcmp(header, "Authorization: Bearer abc123") == 0);
+    free(header);
+
+    assert(build_bearer_header("") == NULL);
+    assert(build_bearer_header(NULL) == NULL);
+}
 
 
 int match_regex(const char *pattern, const char *text) {
@@ -94,6 +133,9 @@ int main(int argc, char **argv) {
     //test_regex_match();
     //test_filter();
     //test_hmac_sha1();
+    test_static_token_option();
+    test_token_from_env();
+    test_build_bearer_header();
     Meter mem = get_memory_meter();
     printf("mem: %ld %f %ld", mem.total, mem.usage, mem.used);
     printf("\n");

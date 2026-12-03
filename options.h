@@ -18,6 +18,7 @@ typedef struct {
 
     char *accessKey;
     char *secretKey;
+    char *token; /* static bearer token; when set it replaces HMAC-SHA1 signing */
 
     int debug;
 
