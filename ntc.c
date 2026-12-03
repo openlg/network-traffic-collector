@@ -221,6 +221,37 @@ size_t read_response_header(char *buffer, size_t size, size_t nitems, void *user
     return length;
 }
 
+/* Render the per-disk usage array. An entry that does not fit is dropped whole,
+ * so the payload is either valid JSON or an empty array, never truncated. */
+static void build_disk_json(const DiskUsage *disks, int count, char *buffer, size_t size) {
+    int emitted = 0;
+    size_t used = (size_t)snprintf(buffer, size, "[");
+    if (used >= size) {
+        buffer[0] = '\0';
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        char entry[256];
+        int written = snprintf(entry, sizeof(entry),
+                               "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\","
+                               "\"total\":%lld,\"used\":%lld,\"usage\":%.4f}",
+                               emitted ? "," : "",
+                               disks[i].mount, disks[i].device, disks[i].fstype,
+                               disks[i].total, disks[i].used, disks[i].usage);
+        if (written < 0 || (size_t)written >= sizeof(entry)) {
+            continue;
+        }
+        if (used + (size_t)written + 2 > size) {   // room for ']' and the NUL
+            break;
+        }
+        memcpy(buffer + used, entry, (size_t)written);
+        used += (size_t)written;
+        emitted++;
+    }
+    buffer[used++] = ']';
+    buffer[used] = '\0';
+}
+
 void push_data_loop() {
 
     CURL * curl = curl_easy_init ( ) ;
@@ -230,7 +261,7 @@ void push_data_loop() {
         Response response;
         response.data = malloc(1);
         response.size = 0;
-        char request_body[2048];
+        char request_body[8192];
 
         char hostname[256];
         char *process_id = getenv("process_id");
@@ -271,17 +302,44 @@ void push_data_loop() {
         char send_str[20];
         char recv_str[20];
         char datetime[80];
+        char disks_json[4096];
         time_t now;
         time_t end;
         double long send_bytes;
         double long recv_bytes;
+        unsigned long long previous_cpu[CPU_TICK_FIELDS];
+
+        read_cpu_ticks(previous_cpu);
 
         while (thread_status != THREAD_FINISHED && sigAtomic == 0) {
             sleep(options.interval);
+
+            /* The CPU window is the reporting interval itself: one snapshot now,
+             * diffed against the one taken at the end of the previous round.
+             * Sampling inside the loop instead of over a fixed one-second window
+             * removes an extra second of blocking and makes the sample cover the
+             * same span the transmit/received counters do. */
+            unsigned long long current_cpu[CPU_TICK_FIELDS];
+            read_cpu_ticks(current_cpu);
+            Meter cpu;
+            cpu.total = sysconf(_SC_NPROCESSORS_ONLN);
+            cpu.used = 0;
+            cpu.usage = cpu_usage_between(previous_cpu, current_cpu);
+            memcpy(previous_cpu, current_cpu, sizeof(previous_cpu));
+
+            Meter mem = get_memory_meter();
+            DiskUsage disks[DISK_MAX];
+            int disk_count = get_disk_usage(disks, DISK_MAX);
+            build_disk_json(disks, disk_count, disks_json, sizeof(disks_json));
+
+            /* Timestamp taken after the samples, so `end` really is the end of
+             * the window the payload describes. */
             now = time(NULL);
             end = now; //metrics.ts;
+            pthread_mutex_lock(&tick_mutex);
             send_bytes = metrics.total_sent;
             recv_bytes = metrics.total_recv;
+            pthread_mutex_unlock(&tick_mutex);
 
             readable_size(send_bytes, send_str);
             readable_size(recv_bytes, recv_str);
@@ -291,9 +349,6 @@ void push_data_loop() {
             if (gethostname(hostname, sizeof(hostname)) != 0) {
                 strcpy(hostname, getenv("HOSTNAME"));
             }
-
-            Meter cpu = get_cpu_meter();
-            Meter mem = get_memory_meter();
 
             sprintf(request_body, "{"
                                   "\"metadata\":{"
@@ -305,7 +360,8 @@ void push_data_loop() {
                                       "\"memory\": \"%ld\", "
                                       "\"mac\": \"%s\", "
                                       "\"ip\": \"%s\", "
-                                      "\"ipv6\": \"%s\" "
+                                      "\"ipv6\": \"%s\", "
+                                      "\"disks\": %s "
                                   "},"
                                   "\"transmit\": %Lf, "
                                   "\"received\": %Lf, "
@@ -315,7 +371,7 @@ void push_data_loop() {
                                   "\"end\": %ld "
                                   "}",
                     options.interface, hostname, process_id, version, cpu.total, mem.total, mac, inet_ntoa(if_ip_addr),
-                    ip6str, send_bytes, recv_bytes, cpu.usage, mem.usage, start, end);
+                    ip6str, disks_json, send_bytes, recv_bytes, cpu.usage, mem.usage, start, end);
 
             log_info("Total send %s, total receive %s, send data %s", send_str, recv_str, request_body);
 

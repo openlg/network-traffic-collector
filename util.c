@@ -11,6 +11,12 @@
 #include "util.h"
 #include <time.h>
 
+// A mount path carrying a quote or backslash would need JSON escaping; such a
+// mount is skipped rather than emitted as a malformed payload.
+static int has_unsafe_json_chars(const char *text) {
+    return strchr(text, '"') != NULL || strchr(text, '\\') != NULL;
+}
+
 const char *suffix[] = {"B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"};
 
 const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -87,90 +93,178 @@ int contains(const char *haystack, const char *needle) {
 }
 
 #ifdef __linux__
+#include <sys/statvfs.h>
 #define BUFFER_SIZE 1024
-
-void read_line(FILE *fp, char *buffer, int size) {
-    if (fgets(buffer, size, fp) == NULL) {
-        perror("fgets failed");
-    }
-    buffer[strcspn(buffer, "\n")] = '\0';
-}
 
 Meter get_memory_meter_linux() {
     Meter meter = {0, 0, 0};
 
-    FILE *fp;
-    char buffer[BUFFER_SIZE];
-    long total_memory, free_memory, available_memory;
-
-    fp = fopen("/proc/meminfo", "r");
+    FILE *fp = fopen("/proc/meminfo", "r");
     if (fp == NULL) {
         return meter;
     }
 
-    read_line(fp, buffer, BUFFER_SIZE);
-    sscanf(buffer, "MemTotal: %ld kB", &total_memory);
-    read_line(fp, buffer, BUFFER_SIZE);
-    sscanf(buffer, "MemFree: %ld kB", &free_memory);
-    read_line(fp, buffer, BUFFER_SIZE);
-    sscanf(buffer, "MemAvailable: %ld kB", &available_memory);
+    // Match on the key, never on line position: /proc/meminfo is a sequence of
+    // key/value pairs, and only "MemTotal:" and "MemAvailable:" are needed.
+    long total_kb = -1, free_kb = -1, available_kb = -1;
+    char buffer[BUFFER_SIZE];
 
+    while (fgets(buffer, sizeof(buffer), fp) != NULL) {
+        long value;
+        if (total_kb < 0 && sscanf(buffer, "MemTotal: %ld kB", &value) == 1) {
+            total_kb = value;
+        } else if (free_kb < 0 && sscanf(buffer, "MemFree: %ld kB", &value) == 1) {
+            free_kb = value;
+        } else if (available_kb < 0 && sscanf(buffer, "MemAvailable: %ld kB", &value) == 1) {
+            available_kb = value;
+        }
+        if (total_kb >= 0 && free_kb >= 0 && available_kb >= 0) {
+            break;
+        }
+    }
     fclose(fp);
 
-    meter.total = total_memory * 1024;
-    meter.used = (total_memory - available_memory) * 1024;
+    if (total_kb <= 0) {
+        return meter;
+    }
+
+    // Kernels before 3.14 have no MemAvailable; MemFree is the conservative
+    // stand-in there (it reports more usage, never less).
+    long effective_available = available_kb >= 0 ? available_kb : (free_kb > 0 ? free_kb : 0);
+    if (effective_available > total_kb) {
+        effective_available = total_kb;
+    }
+
+    meter.total = total_kb * 1024;
+    meter.used = (total_kb - effective_available) * 1024;
     meter.usage = (double)meter.used/(double)meter.total;
 
     return meter;
 }
 
 // Function to read the CPU statistics from /proc/stat
-void get_cpu_times(unsigned long long *cpu_ticks) {
+void read_cpu_ticks(unsigned long long ticks[CPU_TICK_FIELDS]) {
 	FILE *fp;
-	char line[128];
+	char line[256];
+
+	memset(ticks, 0, sizeof(unsigned long long) * CPU_TICK_FIELDS);
+
 	fp = fopen("/proc/stat", "r");
 	if (!fp) {
-		perror("Failed to open /proc/stat");
-		exit(EXIT_FAILURE);
+		return;
 	}
-	fgets(line, sizeof(line), fp);
+	if (fgets(line, sizeof(line), fp) == NULL) {
+		fclose(fp);
+		return;
+	}
 	fclose(fp);
 
+	// user, nice, system, idle, iowait, irq, softirq. Newer kernels append
+	// steal/guest/guest_nice; those are not read, so they stay out of the sum.
 	sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu",
-		   &cpu_ticks[0], &cpu_ticks[1], &cpu_ticks[2],
-		   &cpu_ticks[3], &cpu_ticks[4], &cpu_ticks[5],
-		   &cpu_ticks[6]);
+		   &ticks[0], &ticks[1], &ticks[2],
+		   &ticks[3], &ticks[4], &ticks[5],
+		   &ticks[6]);
 }
 
-// Function to calculate CPU usage
-double calculate_cpu_usage(unsigned long long *prev_ticks, unsigned long long *curr_ticks) {
-	unsigned long long total_ticks_prev, total_ticks_curr, used_ticks;
-
-	total_ticks_prev = prev_ticks[0] + prev_ticks[1] + prev_ticks[2] + prev_ticks[3] +
-					   prev_ticks[4] + prev_ticks[5] + prev_ticks[6];
-
-	total_ticks_curr = curr_ticks[0] + curr_ticks[1] + curr_ticks[2] + curr_ticks[3] +
-					   curr_ticks[4] + curr_ticks[5] + curr_ticks[6];
-
-	used_ticks = (curr_ticks[0] - prev_ticks[0]) + (curr_ticks[2] - prev_ticks[2]);
-
-	double cpu_usage = ((double)used_ticks / (double)(total_ticks_curr - total_ticks_prev));
-	return cpu_usage;
+static int is_denied_filesystem(const char *fstype) {
+    static const char *denied[] = {
+        "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
+        "pstore", "bpf", "tracefs", "debugfs", "securityfs", "configfs",
+        "fusectl", "mqueue", "hugetlbfs", "autofs", "ramfs", "squashfs",
+        "overlay", "nsfs", "rpc_pipefs", "binfmt_misc", "efivarfs", NULL
+    };
+    for (int i = 0; denied[i] != NULL; i++) {
+        if (strcmp(fstype, denied[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
-double get_cpu_used_linux() {
+int get_disk_usage(DiskUsage *disks, int max) {
+    if (disks == NULL || max <= 0) {
+        return 0;
+    }
 
-	// user, nice, system, idle, iowait, irq, softirq
-    unsigned long long prev_ticks[7], curr_ticks[7];
+    FILE *fp = fopen("/proc/mounts", "r");
+    if (fp == NULL) {
+        return 0;
+    }
 
-	get_cpu_times(prev_ticks);
-	sleep(1);
-	get_cpu_times(curr_ticks);
+    int count = 0;
+    char line[512], device[256], mount[256], fstype[64];
 
-    return calculate_cpu_usage(prev_ticks, curr_ticks);
+    while (count < max && fgets(line, sizeof(line), fp) != NULL) {
+        if (sscanf(line, "%255s %255s %63s", device, mount, fstype) != 3) {
+            continue;
+        }
+        // Only real block devices: pseudo filesystems and overlay mounts carry
+        // no capacity a user can act on, and tmpfs reports RAM as disk.
+        if (strncmp(device, "/dev/", 5) != 0 || is_denied_filesystem(fstype)) {
+            continue;
+        }
+        if (has_unsafe_json_chars(device) || has_unsafe_json_chars(mount)) {
+            continue;
+        }
+        // A path longer than the record can hold is skipped, not truncated: a
+        // clipped mount point names a different filesystem.
+        if (strlen(mount) >= DISK_PATH_MAX || strlen(device) >= DISK_PATH_MAX ||
+            strlen(fstype) >= sizeof(disks[count].fstype)) {
+            continue;
+        }
+
+        // One record per block device. A device mounted more than once (bind
+        // mounts) keeps the shortest mount path, which is the real mount point.
+        int existing = -1;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(disks[i].device, device) == 0) {
+                existing = i;
+                break;
+            }
+        }
+        if (existing >= 0) {
+            if (strlen(mount) < strlen(disks[existing].mount)) {
+                memcpy(disks[existing].mount, mount, strlen(mount) + 1);
+            }
+            continue;
+        }
+
+        struct statvfs info;
+        if (statvfs(mount, &info) != 0 || info.f_blocks == 0) {
+            continue;
+        }
+
+        unsigned long long total = (unsigned long long)info.f_blocks * info.f_frsize;
+        unsigned long long free_bytes = (unsigned long long)info.f_bfree * info.f_frsize;
+        unsigned long long available = (unsigned long long)info.f_bavail * info.f_frsize;
+        unsigned long long used = total > free_bytes ? total - free_bytes : 0;
+
+        // Same denominator df uses for its Use% column: reserved blocks that
+        // only root can consume are not capacity, so they are excluded.
+        double usage = 0.0;
+        if (used + available > 0) {
+            usage = (double)used / (double)(used + available);
+        }
+        if (usage > 1.0) {
+            usage = 1.0;
+        }
+
+        memcpy(disks[count].mount, mount, strlen(mount) + 1);
+        memcpy(disks[count].device, device, strlen(device) + 1);
+        memcpy(disks[count].fstype, fstype, strlen(fstype) + 1);
+        disks[count].total = (long long)total;
+        disks[count].used = (long long)used;
+        disks[count].usage = usage;
+        count++;
+    }
+
+    fclose(fp);
+    return count;
 }
 #elif __APPLE__
 #include <sys/sysctl.h>
+#include <sys/mount.h>
 #include <mach/vm_statistics.h>
 #include <mach/mach.h>
 #include <libc.h>
@@ -183,41 +277,137 @@ Meter get_memory_meter_macos() {
     sysctlbyname("hw.memsize", &mem_size, &size, NULL, 0);
     meter.total = mem_size;
 
-    mach_msg_type_number_t count = HOST_VM_INFO_COUNT;
-    vm_statistics_data_t vm_info;
-    kern_return_t ret = host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t)&vm_info, &count);
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_statistics64_data_t vm_info;
+    kern_return_t ret = host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info_t)&vm_info, &count);
     if (ret == KERN_SUCCESS) {
         long page_size = sysconf(_SC_PAGESIZE);
-        meter.used = vm_info.active_count * page_size;
+        // Active + wired + compressed: the pages that cannot be handed out
+        // again without swapping or decompression.
+        long used_pages = (long)(vm_info.active_count + vm_info.wire_count + vm_info.compressor_page_count);
+        meter.used = (long)(used_pages * page_size);
         meter.usage = (double)meter.used / (double)meter.total;
     }
 
     return meter;
 }
 
-double get_cpu_used_macos() {
-    natural_t numCPUs;
+void read_cpu_ticks(unsigned long long ticks[CPU_TICK_FIELDS]) {
+    memset(ticks, 0, sizeof(unsigned long long) * CPU_TICK_FIELDS);
+
+    // Single aggregate sample; PROCESSOR_CPU_LOAD_INFO would need a per-CPU
+    // array walk and a vm_deallocate of the returned buffer.
     host_cpu_load_info_data_t cpuLoad;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-
-    // Get the number of CPUs
-    host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCPUs, (processor_info_array_t *)&cpuLoad, &count);
-
-    uint64_t totalTicks = 0;
-    uint64_t usedTicks = 0;
-
-    for (int i = 0; i < CPU_STATE_MAX; i++) {
-        totalTicks += cpuLoad.cpu_ticks[i];
-        if (i < CPU_STATE_IDLE) {
-            usedTicks += cpuLoad.cpu_ticks[i];
-        }
+    kern_return_t ret = host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO,
+                                        (host_info_t)&cpuLoad, &count);
+    if (ret != KERN_SUCCESS) {
+        return;
     }
 
-    double cpu_usage = ((double)(usedTicks) / (double)totalTicks);
-    return cpu_usage;
+    // Same layout as the Linux fields so one calculation serves both platforms.
+    ticks[0] = cpuLoad.cpu_ticks[CPU_STATE_USER];
+    ticks[1] = cpuLoad.cpu_ticks[CPU_STATE_NICE];
+    ticks[2] = cpuLoad.cpu_ticks[CPU_STATE_SYSTEM];
+    ticks[3] = cpuLoad.cpu_ticks[CPU_STATE_IDLE];
+}
+
+int get_disk_usage(DiskUsage *disks, int max) {
+    if (disks == NULL || max <= 0) {
+        return 0;
+    }
+
+    struct statfs *mounts = NULL;
+    int mounted = getmntinfo(&mounts, MNT_NOWAIT);
+    if (mounted <= 0 || mounts == NULL) {
+        return 0;
+    }
+
+    int count = 0;
+    for (int i = 0; i < mounted && count < max; i++) {
+        struct statfs *entry = &mounts[i];
+        if (strcmp(entry->f_fstypename, "devfs") == 0 ||
+            strcmp(entry->f_fstypename, "autofs") == 0 ||
+            strcmp(entry->f_fstypename, "map") == 0) {
+            continue;
+        }
+        if (has_unsafe_json_chars(entry->f_mntonname) || has_unsafe_json_chars(entry->f_mntfromname)) {
+            continue;
+        }
+        if (entry->f_blocks == 0) {
+            continue;
+        }
+
+        // Skipped rather than truncated: a clipped mount point names a
+        // different filesystem.
+        if (strlen(entry->f_mntonname) >= DISK_PATH_MAX ||
+            strlen(entry->f_mntfromname) >= DISK_PATH_MAX ||
+            strlen(entry->f_fstypename) >= sizeof(disks[count].fstype)) {
+            continue;
+        }
+
+        // One record per mounted device, keeping the shortest mount path.
+        int existing = -1;
+        for (int j = 0; j < count; j++) {
+            if (strcmp(disks[j].device, entry->f_mntfromname) == 0) {
+                existing = j;
+                break;
+            }
+        }
+        if (existing >= 0) {
+            if (strlen(entry->f_mntonname) < strlen(disks[existing].mount)) {
+                memcpy(disks[existing].mount, entry->f_mntonname,
+                       strlen(entry->f_mntonname) + 1);
+            }
+            continue;
+        }
+
+        unsigned long long total = (unsigned long long)entry->f_blocks * entry->f_bsize;
+        unsigned long long free_bytes = (unsigned long long)entry->f_bfree * entry->f_bsize;
+        unsigned long long available = (unsigned long long)entry->f_bavail * entry->f_bsize;
+        unsigned long long used = total > free_bytes ? total - free_bytes : 0;
+
+        double usage = 0.0;
+        if (used + available > 0) {
+            usage = (double)used / (double)(used + available);
+        }
+        if (usage > 1.0) {
+            usage = 1.0;
+        }
+
+        memcpy(disks[count].mount, entry->f_mntonname, strlen(entry->f_mntonname) + 1);
+        memcpy(disks[count].device, entry->f_mntfromname, strlen(entry->f_mntfromname) + 1);
+        memcpy(disks[count].fstype, entry->f_fstypename, strlen(entry->f_fstypename) + 1);
+        disks[count].total = (long long)total;
+        disks[count].used = (long long)used;
+        disks[count].usage = usage;
+        count++;
+    }
+
+    return count;
 }
 
 #endif
+
+double cpu_usage_between(const unsigned long long previous[CPU_TICK_FIELDS],
+                         const unsigned long long current[CPU_TICK_FIELDS]) {
+	unsigned long long total_delta = 0, busy_delta = 0;
+
+	for (int i = 0; i < CPU_TICK_FIELDS; i++) {
+		// A counter that shrank means the snapshot is unusable (wrapped or
+		// reset); contributing zero keeps a garbage delta out of the ratio.
+		unsigned long long delta = current[i] >= previous[i] ? current[i] - previous[i] : 0;
+		total_delta += delta;
+		if (i != 3 && i != 4) {	// everything but idle and iowait is work
+			busy_delta += delta;
+		}
+	}
+
+	if (total_delta == 0) {
+		return 0.0;
+	}
+	return (double)busy_delta / (double)total_delta;
+}
 
 Meter get_memory_meter() {
 #ifdef __linux__
@@ -229,12 +419,14 @@ Meter get_memory_meter() {
 
 Meter get_cpu_meter() {
     Meter meter = {0, 0, 0};
-    meter.total = sysconf(_SC_NPROCESSORS_ONLN);
-#ifdef __linux__
-    meter.usage = get_cpu_used_linux();
-#elif __APPLE__
-    meter.usage = get_cpu_used_macos();
-#endif
+    unsigned long long previous[CPU_TICK_FIELDS], current[CPU_TICK_FIELDS];
 
+    meter.total = sysconf(_SC_NPROCESSORS_ONLN);
+
+    read_cpu_ticks(previous);
+    sleep(1);
+    read_cpu_ticks(current);
+
+    meter.usage = cpu_usage_between(previous, current);
     return meter;
 }
